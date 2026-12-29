@@ -1,0 +1,49 @@
+Table agents {
+  agent_id text [pk]
+  name text [not null]
+  description text [not null]
+  rate_limit_per_minute integer [not null]
+  created_at text [not null]
+}
+
+Table audit {
+  audit_id integer [pk]
+  created_at text [not null]
+  agent_id text [not null]
+  server_id text [not null]
+  tool_name text [not null]
+  action text [not null]
+  outcome text [not null]
+  detail_json text [not null]
+  prev_hash text [not null]
+  entry_hash text [not null]
+}
+
+Table grants {
+  grant_id integer [pk]
+  agent_id text [not null, ref: > agents.agent_id]
+  server_id text [not null, ref: > servers.server_id]
+  tool_id text [ref: > tools.tool_id]
+  effect text [not null]
+  created_at text [not null]
+}
+
+Table servers {
+  server_id text [pk]
+  name text [not null]
+  description text [not null]
+  version text [not null]
+  enabled integer [not null]
+  created_at text [not null]
+}
+
+Table tools {
+  tool_id text [pk]
+  server_id text [not null, ref: > servers.server_id]
+  name text [not null]
+  description text [not null]
+  input_schema_json text [not null]
+  risk_tier text [not null]
+  enabled integer [not null]
+  created_at text [not null]
+}
