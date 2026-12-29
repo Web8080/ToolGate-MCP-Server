@@ -22,8 +22,12 @@ Implemented so far:
 - An HMAC-linked audit chain covering every request, discovery included, with outcomes allowed, denied, validation_failed, approval_required, rate_limited and error. Audit details hold argument keys and a hash, never raw argument or result values. `python -m toolgate verify` recomputes the chain and fails at the first edited, deleted or reordered entry.
 - Response projection and personal data redaction before results return to the agent: per-tool field allowlists, contact fields masked on single records and absent from lists, notes and message bodies dropped, and email, UK phone, postcode, National Insurance and card patterns masked in free text.
 - Configuration from `.env`, with model keys left empty. Every test passes with no key.
+- An agent demo with a deterministic offline planner that discovers, loads one schema and invokes through the gateway, plus a free-tier tool-calling model path (Groq or OpenRouter) that activates only when a key is plugged into `.env`. The model only ever sees the four meta-tools, and every call it makes is executed by the gateway under the agent identity.
+- The full operator command line: `sync`, `serve`, `ask`, `audit`, `verify`, `token report`, plus `measure` and `dashboard`.
+- An operator dashboard on localhost: registry with enable and disable controls, grants with an add-grant control, approvals queue with approve and reject, audit trail with chain verification, discovery test, and token savings. Every control is tested. It binds to 127.0.0.1 by default and ships with no credentials.
+- A measurement harness: prompt-token cost of the full catalog against the four meta-tools at 19, 100 and 1,000 synthetic tools, discovery accuracy on a labelled query set, and local latency per meta-tool.
 
-Roadmap, in build order: an agent demo with a deterministic offline mode, the full command line and dashboard; measured token savings and discovery accuracy; hardening and release.
+Roadmap: hardening, visual dashboard checks and release.
 
 ## Backend servers
 
@@ -60,6 +64,35 @@ PYTHONPATH=src python -m toolgate verify --db toolgate.db
 # audit chain OK: 11 entries verified
 ```
 
+## Measured results
+
+Token counts are estimates from a deterministic estimator (words, numbers and punctuation), not a provider tokenizer. Synthetic catalogs copy the shape of the real tools, so cost per tool stays honest as the catalog grows. The agent loads the four meta-tools whatever the catalog size.
+
+| Tools in catalog | Full catalog in prompt | Four meta-tools | Tokens saved | Saving |
+| --- | ---: | ---: | ---: | ---: |
+| 19 | 3,535 | 498 | 3,037 | 85.9% |
+| 100 | 16,644 | 498 | 16,146 | 97.0% |
+| 1,000 | 161,544 | 498 | 161,046 | 99.7% |
+
+Discovery accuracy on a labelled set of 12 plain-language queries, FTS5 with porter stemming and BM25: top-1 8 of 12 (66.7%), top-3 12 of 12 (100%). The expected tool is always in the top three, but ranking is not perfect, which is why the agent sees a shortlist rather than one forced answer.
+
+Local in-process latency per meta-tool, median of 50 calls on the build machine, labelled local and not a network figure: `discover_server` 0.335 ms, `discover_tools` 0.287 ms, `get_tool_schema` 0.219 ms, `invoke_tool` 0.417 ms. Reproduce with `python -m toolgate measure`.
+
+## Command line and dashboard
+
+```bash
+PYTHONPATH=src python -m toolgate sync --enable-all --seed-agents
+PYTHONPATH=src python -m toolgate ask "get customer CUS-1001"
+PYTHONPATH=src python -m toolgate ask "list overdue invoices" --model
+PYTHONPATH=src python -m toolgate audit --limit 20
+PYTHONPATH=src python -m toolgate verify
+PYTHONPATH=src python -m toolgate token report
+PYTHONPATH=src python -m toolgate dashboard   # http://127.0.0.1:8765
+PYTHONPATH=src python -m toolgate serve --agent support-agent
+```
+
+`ask` runs the deterministic offline agent by default. `--model` uses the free-tier tool-calling model and needs `GROQ_API_KEY` or `OPENROUTER_API_KEY` in `.env`; with no key it refuses cleanly. Demo commands bootstrap an empty registry so they run first time. `sync` on its own never auto-exposes a tool: enabling is the explicit `--enable-all` operator step, and the dashboard enables or disables one tool at a time.
+
 ## Run the tests
 
 ```bash
@@ -86,7 +119,8 @@ Copy `.env.example` to `.env`. Every key ships empty:
 
 ```mermaid
 flowchart TB
-    Agent["AI agent"] -->|"MCP, synchronous"| Gateway["ToolGate MCP server<br/>four meta-tools"]
+    Agent["AI agent<br/>offline planner or model"] -->|"MCP, synchronous"| Gateway["ToolGate MCP server<br/>four meta-tools"]
+    Dashboard["Operator dashboard<br/>localhost only"] --> Gateway
     Operator["Human approver"] -->|"approve or reject, synchronous"| Gateway
     Gateway --> Registry[("SQLite registry<br/>servers, tools, grants, approvals, audit")]
     Gateway --> CRM["CRM backend"]
@@ -96,7 +130,7 @@ flowchart TB
     Gateway --> Operations["Operations backend"]
 ```
 
-Implemented today: the five backends, the registry with sync, and the gateway layer with the four meta-tools, identity, grants, FTS5 discovery, the invoke path with approval, rate limits, the HMAC audit chain, projection and redaction. SQLite is the right store at this scale: one writer, embedded, transactional. The first bottleneck at customer scale is concurrent audit writes, which is where a client-server database replaces SQLite while the schema stays the same.
+Implemented today: the five backends, the registry with sync, the gateway layer with the four meta-tools, identity, grants, FTS5 discovery, the invoke path with approval, rate limits, the HMAC audit chain, projection and redaction, the offline and model agent demo, the operator command line and dashboard, and the measurement harness. SQLite is the right store at this scale: one writer, embedded, transactional. The first bottleneck at customer scale is concurrent audit writes, which is where a client-server database replaces SQLite while the schema stays the same.
 
 ### Low-Level Design
 
@@ -161,6 +195,16 @@ classDiagram
         +db_path
         +model_configured
     }
+    class OfflineAgent {
+        +run(task)
+    }
+    class ModelAgent {
+        +run(task)
+    }
+    class Dashboard {
+        +handle(method, path, form)
+        +page()
+    }
     BackendServer <|-- CrmServer
     BackendServer <|-- BillingServer
     BackendServer <|-- SupportServer
@@ -173,6 +217,10 @@ classDiagram
     ToolGate --> AuditLog : every request
     AuditLog --> VerifyResult : chain verification
     Registry --> SyncReport : reports each sync
+    OfflineAgent --> ToolGate : four meta-tools only
+    ModelAgent --> ToolGate : four meta-tools only
+    Dashboard --> ToolGate : approvals, audit, discovery
+    Dashboard --> Registry : enable, disable, grants
 ```
 
 ### Data model

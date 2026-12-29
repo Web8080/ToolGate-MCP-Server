@@ -32,3 +32,17 @@ first edited or deleted entry. Response projection and personal data
 redaction before results return to the agent. 71 tests passing before the
 push. Stage 2 commit `2826ba63899bee13df3ac86a0c043a0f6cf9fb6e`, pushed
 11:22.
+
+## Stage 4, 19:17 (recovery run from 20:12, Victor approved running code,
+tests and git in the repo at 20:09)
+
+Agent demo with a deterministic offline planner and a free-tier
+tool-calling model path that stays inert until a key is plugged into
+`.env`. Full command line: `sync`, `serve`, `ask`, `audit`, `verify`,
+`token report`, `measure`, `dashboard`. Operator dashboard on localhost
+with registry, grants, approvals queue, audit trail, discovery test and
+token savings, every control tested. Measurement harness: estimated
+prompt tokens for the full catalog against the four meta-tools at 19,
+100 and 1,000 synthetic tools (85.9%, 97.0% and 99.7% saved), discovery
+accuracy on 12 labelled queries (top-1 8 of 12, top-3 12 of 12), local
+latency per meta-tool. 91 tests passing before the push.
