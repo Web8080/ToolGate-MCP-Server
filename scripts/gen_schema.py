@@ -18,8 +18,11 @@ def tables() -> dict[str, list[dict]]:
     conn = sqlite3.connect(":memory:")
     conn.executescript(SCHEMA)
     result = {}
+    # FTS5 virtual tables and their shadow tables are search indexes, not
+    # entities, so they stay out of the data model diagram.
     names = [row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT LIKE '%\\_fts%' ESCAPE '\\' ORDER BY name")]
     for name in names:
         columns = []
         fks = {row[3]: (row[2], row[4]) for row in conn.execute(f"PRAGMA foreign_key_list({name})")}

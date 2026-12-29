@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS idx_tools_server ON tools(server_id);
 CREATE INDEX IF NOT EXISTS idx_grants_agent ON grants(agent_id);
 CREATE INDEX IF NOT EXISTS idx_audit_agent_time ON audit(agent_id, created_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS servers_fts USING fts5(
+    server_id UNINDEXED, name, description, tokenize='porter unicode61'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS tools_fts USING fts5(
+    tool_id UNINDEXED, server_id UNINDEXED, name, description, server_name,
+    tokenize='porter unicode61'
+);
 """
 
 
@@ -111,10 +118,86 @@ class Registry:
                 (spec.description, json.dumps(spec.input_schema), spec.risk_tier.value, spec.tool_id),
             )
         self.conn.commit()
+        self.rebuild_search_index()
         return {"server_id": backend.server_id, "tools_seen": len(backend.list_tools()), "tools_added": added}
 
     def register_all(self, backends: list[BackendServer]) -> list[dict[str, int]]:
         return [self.register_backend(backend) for backend in backends]
+
+    def sync_backend(self, backend: BackendServer) -> dict[str, Any]:
+        """Crawl one backend tool list into the registry.
+
+        New tools start disabled and are enabled one by one by an operator.
+        Sync never enables a tool, never re-enables a disabled tool, and
+        disables (never deletes) tools the backend no longer offers, so
+        audit history keeps its referent.
+        """
+        now = _now()
+        self.conn.execute(
+            "INSERT INTO servers VALUES (?, ?, ?, ?, 1, ?) "
+            "ON CONFLICT(server_id) DO UPDATE SET name=excluded.name, "
+            "description=excluded.description, version=excluded.version",
+            (backend.server_id, backend.name, backend.description, backend.version, now),
+        )
+        existing = {
+            row["tool_id"]: dict(row)
+            for row in self.conn.execute(
+                "SELECT * FROM tools WHERE server_id=?", (backend.server_id,))
+        }
+        added: list[str] = []
+        updated: list[str] = []
+        unchanged = 0
+        seen: set[str] = set()
+        for spec in backend.list_tools():
+            seen.add(spec.tool_id)
+            schema_json = json.dumps(spec.input_schema)
+            row = existing.get(spec.tool_id)
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO tools VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                    (spec.tool_id, spec.server_id, spec.name, spec.description,
+                     schema_json, spec.risk_tier.value, now),
+                )
+                added.append(spec.tool_id)
+            elif (row["description"] != spec.description
+                    or row["input_schema_json"] != schema_json
+                    or row["risk_tier"] != spec.risk_tier.value):
+                # Enabled state is operator state: a changed tool keeps it.
+                self.conn.execute(
+                    "UPDATE tools SET description=?, input_schema_json=?, risk_tier=? "
+                    "WHERE tool_id=?",
+                    (spec.description, schema_json, spec.risk_tier.value, spec.tool_id),
+                )
+                updated.append(spec.tool_id)
+            else:
+                unchanged += 1
+        removed = sorted(set(existing) - seen)
+        for tool_id in removed:
+            self.conn.execute("UPDATE tools SET enabled=0 WHERE tool_id=?", (tool_id,))
+        self.conn.commit()
+        self.rebuild_search_index()
+        return {
+            "server_id": backend.server_id,
+            "added": sorted(added),
+            "updated": sorted(updated),
+            "removed_disabled": removed,
+            "unchanged": unchanged,
+        }
+
+    def rebuild_search_index(self) -> None:
+        """Rebuild both FTS5 indexes from the registry tables."""
+        self.conn.execute("DELETE FROM servers_fts")
+        self.conn.execute(
+            "INSERT INTO servers_fts (server_id, name, description) "
+            "SELECT server_id, name, description FROM servers"
+        )
+        self.conn.execute("DELETE FROM tools_fts")
+        self.conn.execute(
+            "INSERT INTO tools_fts (tool_id, server_id, name, description, server_name) "
+            "SELECT t.tool_id, t.server_id, replace(t.name, '_', ' '), t.description, s.name "
+            "FROM tools t JOIN servers s ON s.server_id = t.server_id"
+        )
+        self.conn.commit()
 
     def enable_tool(self, tool_id: str) -> None:
         cursor = self.conn.execute("UPDATE tools SET enabled=1 WHERE tool_id=?", (tool_id,))
@@ -140,12 +223,43 @@ class Registry:
     def grant(self, agent_id: str, server_id: str, tool_id: str | None = None, effect: str = "allow") -> None:
         if effect not in ("allow", "deny", "approval"):
             raise ToolError(f"invalid grant effect: {effect}")
+        # SQLite treats NULL tool_id values as distinct in the UNIQUE index,
+        # so a plain upsert would stack duplicate server-level grants.
+        # Delete the matching grant first, then insert the replacement.
         self.conn.execute(
-            "INSERT INTO grants (agent_id, server_id, tool_id, effect, created_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(agent_id, server_id, tool_id) DO UPDATE SET effect=excluded.effect",
+            "DELETE FROM grants WHERE agent_id=? AND server_id=? AND tool_id IS ?",
+            (agent_id, server_id, tool_id),
+        )
+        self.conn.execute(
+            "INSERT INTO grants (agent_id, server_id, tool_id, effect, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
             (agent_id, server_id, tool_id, effect, _now()),
         )
         self.conn.commit()
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM agents WHERE agent_id=?", (agent_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM agents ORDER BY agent_id").fetchall()
+        return [dict(row) for row in rows]
+
+    def grants_for(self, agent_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM grants WHERE agent_id=? ORDER BY server_id, tool_id",
+            (agent_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_tool(self, tool_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM tools WHERE tool_id=?", (tool_id,)).fetchone()
+        if row is None:
+            return None
+        tool = dict(row)
+        tool["input_schema"] = json.loads(tool.pop("input_schema_json"))
+        return tool
 
     def list_servers(self) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM servers ORDER BY server_id").fetchall()
