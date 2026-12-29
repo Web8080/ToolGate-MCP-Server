@@ -6,6 +6,24 @@ Table agents {
   created_at text [not null]
 }
 
+Table approvals {
+  approval_id integer [pk]
+  created_at text [not null]
+  expires_at text [not null]
+  agent_id text [not null, ref: > agents.agent_id]
+  server_id text [not null]
+  tool_id text [not null]
+  tool_name text [not null]
+  risk_tier text [not null]
+  arguments_json text [not null]
+  status text [not null]
+  decided_by text [not null]
+  decided_at text [not null]
+  decision_note text [not null]
+  executed_at text [not null]
+  result_json text [not null]
+}
+
 Table audit {
   audit_id integer [pk]
   created_at text [not null]

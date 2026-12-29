@@ -101,16 +101,18 @@ def test_deny_grant_hides_a_tool(gate):
                          {"customer_id": "cus_001", "channel": "email", "body": "hi"})
 
 
-def test_approval_grant_is_visible_but_not_invocable_yet(gate):
+def test_approval_grant_is_visible_and_gated_on_invoke(gate):
     gate.registry.grant("support-agent", "billing", "billing:issue_refund",
                         effect="approval")
     names = {t["name"] for t in gate.discover_tools("support-agent", "billing")}
     assert "issue_refund" in names
     schema = gate.get_tool_schema("support-agent", "billing:issue_refund")
     assert schema["effect"] == "approval"
-    with pytest.raises(ToolError, match="requires human approval"):
-        gate.invoke_tool("support-agent", "billing:issue_refund",
-                         {"invoice_id": "inv_001", "amount_pence": 100, "reason": "test"})
+    result = gate.invoke_tool("support-agent", "billing:issue_refund",
+                              {"invoice_id": "INV-2001", "amount_pence": 100,
+                               "reason": "test"})
+    assert result["status"] == "approval_required"
+    assert gate.list_approvals()[0]["approval_id"] == result["approval_id"]
 
 
 def test_get_tool_schema_loads_one_definition(gate):

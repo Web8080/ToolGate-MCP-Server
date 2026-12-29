@@ -11,14 +11,19 @@ Implemented so far:
 - Five backend MCP servers with fictional UK business data: CRM, billing, support, documents and operations, 22 tools in total.
 - Risk tiers on every tool: `read`, `write` and `dangerous`. Dangerous tools include issuing a GBP refund, sending an external customer message and deleting records.
 - Closed input schemas on every tool (`additionalProperties: false`), with unknown fields, missing required fields, wrong types and bad enum values rejected before a handler runs.
-- SQLite registry for servers, tools, agents, grants and audit.
+- SQLite registry for servers, tools, agents, grants, approvals and audit.
 - Registry sync that crawls each backend tool list. New tools start disabled and are enabled one by one. Sync never auto-exposes a new tool, never re-enables a disabled one, and disables (never deletes) tools a backend stops offering.
 - The ToolGate MCP server with four meta-tools: `discover_server`, `discover_tools`, `get_tool_schema`, `invoke_tool`, served over FastMCP with the agent identity fixed at connection time.
 - Grants enforced on discovery: ungranted servers and tools are hidden, not refused, and a schema lookup for a hidden tool returns the same "not found" as a tool that does not exist. Deny beats approval beats allow. Three seeded agents: a support agent with broad read access, an intern agent on one server with a tight rate limit, and a guest agent with no grants that discovers nothing.
 - FTS5 full-text discovery search with porter stemming and BM25 ranking, so "refunding" finds the refund tool. User input is quoted term by term, so FTS5 operators cannot be injected.
+- The invoke path, in order: identity, per-agent rate limit, grant and visibility, gateway-side argument validation against the schema stored in the registry (unknown fields rejected), then permission. Allow executes read and write tools. Deny and no grant stay hidden as "tool not found", with the real reason recorded for operators.
+- Human approval: an approval grant, and every dangerous tool even under an allow grant, creates a pending approval and executes nothing. A person other than the requesting agent approves or rejects it. The decision is committed and audited before execution, the exact approved arguments run once, and grants and schema are rechecked at execution time so a revoked grant blocks a stale approval. Approvals expire after 24 hours by default.
+- Per-agent rate limits over a sliding one-minute window, counted from the audit trail. Denied, invalid and approval-gated attempts count, so probing is limited too. The intern agent is capped at 5 invoke attempts per minute.
+- An HMAC-linked audit chain covering every request, discovery included, with outcomes allowed, denied, validation_failed, approval_required, rate_limited and error. Audit details hold argument keys and a hash, never raw argument or result values. `python -m toolgate verify` recomputes the chain and fails at the first edited, deleted or reordered entry.
+- Response projection and personal data redaction before results return to the agent: per-tool field allowlists, contact fields masked on single records and absent from lists, notes and message bodies dropped, and email, UK phone, postcode, National Insurance and card patterns masked in free text.
 - Configuration from `.env`, with model keys left empty. Every test passes with no key.
 
-Roadmap, in build order: the invoke path with human approval, rate limits, an HMAC-linked audit chain, response projection and personal data redaction; an agent demo with a deterministic offline mode, command line and dashboard; measured token savings and discovery accuracy.
+Roadmap, in build order: an agent demo with a deterministic offline mode, the full command line and dashboard; measured token savings and discovery accuracy; hardening and release.
 
 ## Backend servers
 
@@ -31,6 +36,29 @@ Roadmap, in build order: the invoke path with human approval, rate limits, an HM
 | `operations` | list, get, schedule, cancel job | none |
 
 All data is fictional. Money is handled in pence with currency GBP. Outbound messages are queued in an outbox, never sent.
+
+## Invoke, approval and audit
+
+An allowed call returns the projected, redacted result. A gated call returns `approval_required` with an approval id and executes nothing:
+
+```python
+result = gate.invoke_tool("intern-agent", "support:send_customer_message",
+                          {"customer_id": "CUS-1001", "channel": "email",
+                           "body": "Your ticket is updated."})
+# {"status": "approval_required", "approval_id": 1, ...}
+gate.list_approvals()                       # operator queue, exact arguments
+gate.approve(result["approval_id"], approver="victor", note="Checked")
+gate.reject(other_id, approver="victor", note="Wrong channel")
+gate.audit_trail(limit=20)                  # blocked, gated and limited calls
+gate.verify_audit()                         # chain check, first bad entry named
+```
+
+Verify a registry file from the command line, with `TOOLGATE_AUDIT_HMAC_KEY` set in the environment or `.env`:
+
+```bash
+PYTHONPATH=src python -m toolgate verify --db toolgate.db
+# audit chain OK: 11 entries verified
+```
 
 ## Run the tests
 
@@ -59,7 +87,8 @@ Copy `.env.example` to `.env`. Every key ships empty:
 ```mermaid
 flowchart TB
     Agent["AI agent"] -->|"MCP, synchronous"| Gateway["ToolGate MCP server<br/>four meta-tools"]
-    Gateway --> Registry[("SQLite registry<br/>servers, tools, grants, audit")]
+    Operator["Human approver"] -->|"approve or reject, synchronous"| Gateway
+    Gateway --> Registry[("SQLite registry<br/>servers, tools, grants, approvals, audit")]
     Gateway --> CRM["CRM backend"]
     Gateway --> Billing["Billing backend"]
     Gateway --> Support["Support backend"]
@@ -67,7 +96,7 @@ flowchart TB
     Gateway --> Operations["Operations backend"]
 ```
 
-Implemented today: the five backends, the registry with sync, and the gateway layer with the four meta-tools, identity, grants and FTS5 discovery. SQLite is the right store at this scale: one writer, embedded, transactional. The first bottleneck at customer scale is concurrent audit writes, which is where a client-server database replaces SQLite while the schema stays the same.
+Implemented today: the five backends, the registry with sync, and the gateway layer with the four meta-tools, identity, grants, FTS5 discovery, the invoke path with approval, rate limits, the HMAC audit chain, projection and redaction. SQLite is the right store at this scale: one writer, embedded, transactional. The first bottleneck at customer scale is concurrent audit writes, which is where a client-server database replaces SQLite while the schema stays the same.
 
 ### Low-Level Design
 
@@ -96,6 +125,8 @@ classDiagram
         +enable_tool(tool_id)
         +add_agent()
         +grant()
+        +create_approval()
+        +decide_approval()
         +list_tools()
         +counts()
     }
@@ -104,6 +135,21 @@ classDiagram
         +discover_tools(agent_id, server_id, query)
         +get_tool_schema(agent_id, tool_id)
         +invoke_tool(agent_id, tool_id, arguments)
+        +approve(approval_id, approver)
+        +reject(approval_id, approver)
+        +audit_trail()
+        +verify_audit()
+    }
+    class AuditLog {
+        +append(action, outcome, detail)
+        +trail(limit, agent_id)
+        +verify()
+    }
+    class VerifyResult {
+        +ok
+        +entries
+        +first_bad_id
+        +summary()
     }
     class SyncReport {
         +added
@@ -122,8 +168,10 @@ classDiagram
     BackendServer <|-- OperationsServer
     BackendServer --> ToolSpec : registers
     Registry --> BackendServer : syncs catalog
-    ToolGate --> Registry : grants and FTS5 discovery
+    ToolGate --> Registry : grants, approvals and FTS5 discovery
     ToolGate --> BackendServer : forwards granted calls
+    ToolGate --> AuditLog : every request
+    AuditLog --> VerifyResult : chain verification
     Registry --> SyncReport : reports each sync
 ```
 
@@ -133,7 +181,9 @@ Generated from the real schema, see [docs/data-model.md](docs/data-model.md) and
 
 ## Security posture
 
-Deny by default at every layer: tools disabled until enabled, agents with no grants discover nothing, dangerous tools classified at definition time, arguments validated against the stored schema, and an audit table designed for an HMAC-linked chain so edited history is detectable.
+Deny by default at every layer: tools disabled until enabled, agents with no grants discover nothing, dangerous tools gated for human approval even under an allow grant, arguments validated at the gateway against the stored schema with unknown fields rejected, per-agent rate limits counted from the audit trail, results projected and redacted, and every request written to an HMAC-linked audit chain so edited history is detectable.
+
+Honest limits: set `TOOLGATE_AUDIT_HMAC_KEY` to a real secret in deployment. With an empty key the chain detects accidental edits, but anyone who can write the database could recompute it. Deleting the final audit entry is only detectable against an externally anchored head hash. Approval arguments are stored in the registry so the exact approved call can run, so the database file itself needs operator-only access.
 
 ## Licence
 

@@ -6,6 +6,7 @@ Interactive DBML source: `docs/schema.dbml`, paste it into dbdiagram.io to explo
 
 ```mermaid
 erDiagram
+    agents ||--o{ approvals : "agent_id"
     agents ||--o{ grants : "agent_id"
     servers ||--o{ grants : "server_id"
     tools ||--o{ grants : "tool_id"
@@ -16,6 +17,23 @@ erDiagram
         TEXT description
         INTEGER rate_limit_per_minute
         TEXT created_at
+    }
+    approvals {
+        INTEGER approval_id PK
+        TEXT created_at
+        TEXT expires_at
+        TEXT agent_id FK
+        TEXT server_id
+        TEXT tool_id
+        TEXT tool_name
+        TEXT risk_tier
+        TEXT arguments_json
+        TEXT status
+        TEXT decided_by
+        TEXT decided_at
+        TEXT decision_note
+        TEXT executed_at
+        TEXT result_json
     }
     audit {
         INTEGER audit_id PK

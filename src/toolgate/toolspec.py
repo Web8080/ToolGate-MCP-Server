@@ -64,25 +64,48 @@ def integer(description: str) -> dict[str, Any]:
 _TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "object": dict, "array": list}
 
 
-def validate_arguments(spec: ToolSpec, arguments: dict[str, Any]) -> None:
-    """Reject unknown fields, missing required fields and wrong primitive types."""
-    if not isinstance(arguments, dict):
-        raise ToolError("arguments must be an object")
-    properties = spec.input_schema.get("properties", {})
-    unknown = sorted(set(arguments) - set(properties))
-    if unknown:
-        raise ToolError(f"unknown fields: {', '.join(unknown)}")
-    for name in spec.input_schema.get("required", []):
-        if name not in arguments or arguments[name] in (None, ""):
-            raise ToolError(f"missing required field: {name}")
-    for name, value in arguments.items():
-        expected = properties[name].get("type")
-        py_type = _TYPES.get(expected)
-        if py_type is None:
-            continue
-        if expected == "integer" and isinstance(value, bool):
-            raise ToolError(f"field {name} must be integer")
+def _validate_value(name: str, value: Any, rule: dict[str, Any]) -> None:
+    expected = rule.get("type")
+    py_type = _TYPES.get(expected)
+    if py_type is not None:
+        if expected in ("integer", "number") and isinstance(value, bool):
+            raise ToolError(f"field {name} must be {expected}")
         if not isinstance(value, py_type):
             raise ToolError(f"field {name} must be {expected}")
-        if expected == "string" and properties[name].get("enum") and value not in properties[name]["enum"]:
-            raise ToolError(f"field {name} must be one of {properties[name]['enum']}")
+    if rule.get("enum") is not None and value not in rule["enum"]:
+        raise ToolError(f"field {name} must be one of {rule['enum']}")
+    if expected == "object" and isinstance(value, dict):
+        validate_against_schema(rule, value, prefix=f"{name}.")
+    if expected == "array" and isinstance(value, list) and rule.get("items"):
+        for index, item in enumerate(value):
+            _validate_value(f"{name}[{index}]", item, rule["items"])
+
+
+def validate_against_schema(input_schema: dict[str, Any], arguments: Any,
+                            prefix: str = "") -> None:
+    """Validate arguments against a stored JSON schema, deny by default.
+
+    Unknown fields are rejected unless the schema explicitly sets
+    additionalProperties to true. Missing required fields, wrong types
+    (booleans are not integers) and bad enum values are rejected before
+    any handler or approval request is created.
+    """
+    if not isinstance(arguments, dict):
+        raise ToolError("arguments must be an object")
+    properties = input_schema.get("properties", {})
+    if input_schema.get("additionalProperties") is not True:
+        unknown = sorted(set(arguments) - set(properties))
+        if unknown:
+            raise ToolError(f"unknown fields: {', '.join(prefix + name for name in unknown)}")
+    for name in input_schema.get("required", []):
+        if name not in arguments or arguments[name] in (None, ""):
+            raise ToolError(f"missing required field: {prefix}{name}")
+    for name, value in arguments.items():
+        if name in properties:
+            _validate_value(prefix + name, value, properties[name])
+
+
+def validate_arguments(spec: ToolSpec, arguments: dict[str, Any]) -> None:
+    """Backend-side check against the tool definition. The gateway also
+    validates against the schema stored in the registry before forwarding."""
+    validate_against_schema(spec.input_schema, arguments)

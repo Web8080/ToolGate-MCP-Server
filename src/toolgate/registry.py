@@ -62,6 +62,26 @@ CREATE TABLE IF NOT EXISTS audit (
     prev_hash TEXT NOT NULL DEFAULT '',
     entry_hash TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    server_id TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    arguments_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected', 'executed',
+                          'execution_failed', 'expired', 'blocked')),
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT '',
+    decision_note TEXT NOT NULL DEFAULT '',
+    executed_at TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_tools_server ON tools(server_id);
 CREATE INDEX IF NOT EXISTS idx_grants_agent ON grants(agent_id);
 CREATE INDEX IF NOT EXISTS idx_audit_agent_time ON audit(agent_id, created_at);
@@ -277,8 +297,65 @@ class Registry:
             tools.append(tool)
         return tools
 
+    # Approvals are operator state. The gateway creates a pending row before
+    # any gated execution and records the human decision on the same row, so
+    # the exact arguments a person approved are the arguments that run.
+
+    def create_approval(self, *, created_at: str, expires_at: str, agent_id: str,
+                        server_id: str, tool_id: str, tool_name: str,
+                        risk_tier: str, arguments: dict[str, Any]) -> int:
+        cursor = self.conn.execute(
+            "INSERT INTO approvals (created_at, expires_at, agent_id, server_id, "
+            "tool_id, tool_name, risk_tier, arguments_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (created_at, expires_at, agent_id, server_id, tool_id, tool_name,
+             risk_tier, json.dumps(arguments, sort_keys=True)),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def get_approval(self, approval_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM approvals WHERE approval_id=?", (approval_id,)).fetchone()
+        if row is None:
+            return None
+        approval = dict(row)
+        approval["arguments"] = json.loads(approval.pop("arguments_json"))
+        approval["result"] = json.loads(approval["result_json"]) if approval["result_json"] else None
+        return approval
+
+    def list_approvals(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        if status:
+            rows = self.conn.execute(
+                "SELECT approval_id FROM approvals WHERE status=? ORDER BY approval_id",
+                (status,)).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT approval_id FROM approvals ORDER BY approval_id").fetchall()
+        return [self.get_approval(row[0]) for row in rows]
+
+    def decide_approval(self, approval_id: int, status: str, decided_by: str,
+                        decided_at: str, note: str = "") -> bool:
+        """Claim a pending approval for one decision. False if already decided."""
+        cursor = self.conn.execute(
+            "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=? "
+            "WHERE approval_id=? AND status='pending'",
+            (status, decided_by, decided_at, note, approval_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount == 1
+
+    def finish_approval(self, approval_id: int, status: str, executed_at: str,
+                        result: Any = None) -> None:
+        self.conn.execute(
+            "UPDATE approvals SET status=?, executed_at=?, result_json=? WHERE approval_id=?",
+            (status, executed_at,
+             json.dumps(result, sort_keys=True, default=str) if result is not None else "",
+             approval_id),
+        )
+        self.conn.commit()
+
     def counts(self) -> dict[str, int]:
         return {
             table: self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("servers", "tools", "agents", "grants", "audit")
+            for table in ("servers", "tools", "agents", "grants", "audit", "approvals")
         }
