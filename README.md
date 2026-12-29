@@ -1,12 +1,14 @@
 # ToolGate MCP Server
 
+<img src="docs/logo.svg" alt="ToolGate logo" width="96">
+
 An MCP server that gives agents four meta-tools to discover and invoke granted business tools safely, with approvals, rate limits and a tamper-evident audit trail.
 
 Agents connect to one server instead of loading every business tool into the prompt. ToolGate hides servers and tools an agent was never granted, checks identity, grants, rate limits and arguments before forwarding a call, and writes an audit record for every request.
 
 ## Status
 
-Implemented so far:
+### Implemented
 
 - Five backend MCP servers with fictional UK business data: CRM, billing, support, documents and operations, 22 tools in total.
 - Risk tiers on every tool: `read`, `write` and `dangerous`. Dangerous tools include issuing a GBP refund, sending an external customer message and deleting records.
@@ -27,7 +29,19 @@ Implemented so far:
 - An operator dashboard on localhost: registry with enable and disable controls, grants with an add-grant control, approvals queue with approve and reject, audit trail with chain verification, discovery test, and token savings. Every control is tested. It binds to 127.0.0.1 by default and ships with no credentials.
 - A measurement harness: prompt-token cost of the full catalog against the four meta-tools at 19, 100 and 1,000 synthetic tools, discovery accuracy on a labelled query set, and local latency per meta-tool.
 
-Roadmap: hardening, visual dashboard checks and release.
+### Customer deployment design
+
+Not built here, needed before real customer use: real backend MCP servers
+over the network instead of the in-process fictional ones, operator
+authentication and CSRF protection on the dashboard, per-user identity
+(OIDC or equivalent) instead of an agent id fixed at connection time, a
+client-server database for concurrent audit writes, an externally anchored
+audit head hash, and secrets management for the audit HMAC key.
+
+### Roadmap
+
+Embeddings alongside keyword discovery, approval notifications, per-tool
+rate limits, and a hosted read-only demo with synthetic data.
 
 ## Backend servers
 
@@ -93,6 +107,15 @@ PYTHONPATH=src python -m toolgate serve --agent support-agent
 
 `ask` runs the deterministic offline agent by default. `--model` uses the free-tier tool-calling model and needs `GROQ_API_KEY` or `OPENROUTER_API_KEY` in `.env`; with no key it refuses cleanly. Demo commands bootstrap an empty registry so they run first time. `sync` on its own never auto-exposes a tool: enabling is the explicit `--enable-all` operator step, and the dashboard enables or disables one tool at a time.
 
+Operator dashboard, desktop width, from the running product with seeded
+fictional data:
+
+![ToolGate operator dashboard, desktop](docs/dashboard.png)
+
+The same dashboard at mobile width:
+
+![ToolGate operator dashboard, mobile](docs/dashboard-mobile.png)
+
 ## Run the tests
 
 ```bash
@@ -112,6 +135,17 @@ Copy `.env.example` to `.env`. Every key ships empty:
 - `TOOLGATE_AUDIT_HMAC_KEY`: key for the audit chain.
 
 `.env` is gitignored. Never commit a real key.
+
+Plug in a model key, exact steps:
+
+1. `cp .env.example .env`
+2. Edit `.env` and set one of `GROQ_API_KEY=` or `OPENROUTER_API_KEY=` to
+   your key. Leave the other empty.
+3. Set `TOOLGATE_AUDIT_HMAC_KEY=` to a long random secret, for example the
+   output of `python3 -c "import secrets; print(secrets.token_hex(32))"`.
+4. Run `PYTHONPATH=src python -m toolgate ask "list overdue invoices" --model`.
+   With no key set, `--model` refuses cleanly and the offline agent still
+   works.
 
 ## System design
 
@@ -225,13 +259,62 @@ classDiagram
 
 ### Data model
 
-Generated from the real schema, see [docs/data-model.md](docs/data-model.md) and the DBML source in [docs/schema.dbml](docs/schema.dbml). Regenerate with `python scripts/gen_schema.py`.
+Generated from the real schema, see [docs/data-model.md](docs/data-model.md). For the interactive diagram, open [dbdiagram.io](https://dbdiagram.io/) and paste in the DBML source from [docs/schema.dbml](docs/schema.dbml). Regenerate both with `python scripts/gen_schema.py`; a CI test fails if they drift from the schema.
 
 ## Security posture
 
 Deny by default at every layer: tools disabled until enabled, agents with no grants discover nothing, dangerous tools gated for human approval even under an allow grant, arguments validated at the gateway against the stored schema with unknown fields rejected, per-agent rate limits counted from the audit trail, results projected and redacted, and every request written to an HMAC-linked audit chain so edited history is detectable.
 
-Honest limits: set `TOOLGATE_AUDIT_HMAC_KEY` to a real secret in deployment. With an empty key the chain detects accidental edits, but anyone who can write the database could recompute it. Deleting the final audit entry is only detectable against an externally anchored head hash. Approval arguments are stored in the registry so the exact approved call can run, so the database file itself needs operator-only access.
+See Honest limitations below.
+
+## Honest limitations
+
+What is simulated and what is real: the gateway, registry, grants,
+approvals, rate limits, audit chain, redaction and dashboard are real code
+over a real SQLite database. The five backend servers run in-process with
+fictional UK business data, they are not separate MCP servers over a
+network, and sync crawls their in-process tool lists. Refunds move no
+money, outbound messages sit in an outbox and are never sent, and deletes
+remove fictional records only. The offline agent is a deterministic planner,
+not a language model.
+
+What has not been tested: no live model provider call has been made, the
+Groq and OpenRouter path is tested only with a fake transport and empty
+keys. The FastMCP transport is an optional dependency and its test is
+skipped when fastmcp is not installed, so CI does not exercise a real MCP
+client handshake. There is no load test, no concurrent-writer test, no
+real customer data, and no penetration test.
+
+Trust assumptions and where the boundary sits: agent identity is fixed at
+connection time and trusted, there is no per-user authentication. The
+dashboard has no login and no CSRF token, it is safe only bound to
+127.0.0.1 as shipped. Anyone who can write the SQLite file can read stored
+approval arguments and, if `TOOLGATE_AUDIT_HMAC_KEY` is left empty,
+recompute the audit chain. Deleting the final audit entry is detectable
+only against an externally anchored head hash, which this repo does not
+provide. Redaction is pattern based, so personal data in an unrecognised
+format can pass through.
+
+Known failure modes, measured: discovery ranking is imperfect, top-1
+8 of 12 labelled queries (66.7%), top-3 12 of 12, so an agent can pick the
+wrong tool from the shortlist. Token savings use a deterministic estimator,
+not a provider tokenizer, and the 100 and 1,000 tool catalogs are synthetic
+copies of the real tool shapes, so the 97.0% and 99.7% figures are
+estimates. A dangerous tool always needs approval even under an allow
+grant, so fully autonomous dangerous actions are impossible by design.
+
+Scale and performance limits, measured locally on the build machine:
+median in-process latency 0.219 ms to 0.417 ms per meta-tool, not a network
+figure. The dashboard server is single-threaded on purpose because the
+SQLite connection is not thread-safe, and SQLite allows one writer, so
+concurrent audit writes are the first bottleneck. Only 22 real tools are
+registered; behaviour at 1,000 real tools is unmeasured.
+
+What a customer deployment still needs, labelled Customer deployment design above: network backend MCP servers, operator authentication,
+per-user identity, a client-server database, audit head anchoring and
+secrets management. Roadmap items are listed under Status and are not
+implemented.
+
 
 ## Licence
 

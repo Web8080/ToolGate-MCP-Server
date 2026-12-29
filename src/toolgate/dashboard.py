@@ -34,6 +34,10 @@ border:1px solid #3a4a73;border-radius:6px;padding:6px 9px}
 .notice{background:#17351f;border:1px solid #2c6b3c;border-radius:8px;padding:10px 14px}
 .error{background:#3d1a1a;border:1px solid #8c2b2b;border-radius:8px;padding:10px 14px}
 code{color:#a8c7ff} .muted{color:#93a1bd}
+@media (max-width:640px){header,main{padding:14px}h1{font-size:19px}
+nav a{display:inline-block;margin:8px 12px 0 0}section{padding:12px}
+input,select,button{margin:4px 4px 4px 0;max-width:100%}
+table{font-size:12px}th,td{padding:6px 4px}code{word-break:break-all}}
 """
 
 
@@ -256,6 +260,13 @@ def serve_dashboard(gate: ToolGate, host: str = "127.0.0.1",
             payload = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; style-src 'unsafe-inline'; "
+                             "form-action 'self'; base-uri 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -264,8 +275,16 @@ def serve_dashboard(gate: ToolGate, host: str = "127.0.0.1",
             self._reply("GET")
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length).decode("utf-8") if length else ""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 65536:
+                self.send_response(413)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
             form = {key: values[0] for key, values in parse_qs(raw).items()}
             self._reply("POST", form)
 

@@ -46,3 +46,15 @@ prompt tokens for the full catalog against the four meta-tools at 19,
 100 and 1,000 synthetic tools (85.9%, 97.0% and 99.7% saved), discovery
 accuracy on 12 labelled queries (top-1 8 of 12, top-3 12 of 12), local
 latency per meta-tool. 91 tests passing before the push.
+
+## Stage 5, 22:00
+
+Hardening: dashboard security headers, POST body cap, mobile layout fix
+verified at 390px width, desktop and mobile screenshots from the running
+dashboard in the README, distinct logo, System design HLD and LLD diagrams,
+data model generated from the real schema with dbdiagram link, exact key
+plug-in steps, Honest limitations section, Implemented, Customer
+deployment design and Roadmap labels. Release tests fail CI if the diagrams,
+Honest limitations section, logo, screenshots or schema diagrams go missing
+or drift. Measured again: token saving 85.9% at 19 tools, 97.0% at 100,
+99.7% at 1,000 synthetic tools, discovery top-1 8 of 12, top-3 12 of 12.
